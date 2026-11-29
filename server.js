@@ -1,189 +1,118 @@
+// Servidor do Duelo 3D (Node.js + WebSocket)
+// Protocolo usado pelo Duelo3D.html:
+//   cliente -> servidor: create_room | join_room | leave_room | start_match
+//   servidor -> cliente: connected | room_created | room_joined | player_joined |
+//                        player_left | left_room | match_started | error
 const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const WebSocket = require('ws');
+const { WebSocketServer } = require('ws');
 
-const PORT = process.env.PORT || 3000;
-const rooms = new Map();
+const PORT = process.env.PORT || 8080;
 const MAX_PLAYERS = 4;
-const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const MIN_PLAYERS_TO_START = 2;
 
-function makeCode() {
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Servidor Duelo 3D online');
+});
+const wss = new WebSocketServer({ server });
+
+// rooms: código -> { code, mode, host: ws, players: Set<ws>, started: boolean }
+const rooms = new Map();
+
+function send(ws, obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+function broadcast(room, obj, except) {
+  for (const p of room.players) if (p !== except) send(p, obj);
+}
+function newCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code;
   do {
-    code = Array.from({ length: 6 }, () =>
-      alphabet[Math.floor(Math.random() * alphabet.length)]
-    ).join('');
+    code = '';
+    for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
   } while (rooms.has(code));
   return code;
 }
 
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-
-  if (url.pathname === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({
-      ok: true,
-      service: 'Duelo 3D',
-      rooms: rooms.size
-    }));
+function leaveRoom(ws, notify) {
+  const room = ws.room;
+  if (!room) return;
+  room.players.delete(ws);
+  ws.room = null;
+  if (room.players.size === 0) {
+    rooms.delete(room.code);
+    return;
   }
-
-  if (url.pathname === '/' || url.pathname === '/Duelo3D.html') {
-    const file = path.join(__dirname, 'Duelo3D.html');
-
-    return fs.readFile(file, (err, data) => {
-      if (err) {
-        res.writeHead(404);
-        return res.end('Arquivo Duelo3D.html nao encontrado.');
-      }
-
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8'
-      });
-      res.end(data);
-    });
-  }
-
-  res.writeHead(404);
-  res.end('Pagina nao encontrada');
-});
-
-const wss = new WebSocket.Server({ server });
-
-function send(ws, data) {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
-  }
+  // se o criador saiu, o próximo jogador assume a sala
+  if (room.host === ws) room.host = room.players.values().next().value;
+  if (notify) broadcast(room, { type: 'player_left', roomCode: room.code, players: room.players.size });
 }
 
-function broadcast(room, data, except) {
-  for (const player of room.players) {
-    if (player !== except) send(player, data);
-  }
-}
+wss.on('connection', (ws) => {
+  ws.room = null;
+  send(ws, { type: 'connected', message: 'Conectado ao servidor do Duelo 3D.' });
 
-function leave(ws) {
-  if (!ws.roomCode) return;
+  ws.on('message', (raw) => {
+    let m;
+    try { m = JSON.parse(raw.toString()); } catch (_) { return send(ws, { type: 'error', message: 'Mensagem inválida.' }); }
 
-  const room = rooms.get(ws.roomCode);
-
-  if (room) {
-    room.players = room.players.filter(p => p !== ws);
-
-    broadcast(room, {
-      type: 'player_left',
-      playerId: ws.playerId,
-      players: room.players.length
-    });
-
-    if (room.players.length === 0) {
-      rooms.delete(room.code);
-    }
-  }
-
-  ws.roomCode = null;
-}
-
-wss.on('connection', ws => {
-  ws.playerId = Math.random().toString(36).slice(2, 10);
-
-  ws.on('message', raw => {
-    let msg;
-
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return send(ws, {
-        type: 'error',
-        message: 'Mensagem invalida'
-      });
-    }
-
-    if (msg.action === 'create_room') {
-      leave(ws);
-
-      const mode = ['teams', 'battle', 'headshot'].includes(msg.mode)
-        ? msg.mode : 'battle';
-
-      const code = makeCode();
-      const room = { code, mode, players: [ws] };
-
-      rooms.set(code, room);
-      ws.roomCode = code;
-
-      return send(ws, {
-        type: 'room_created',
-        roomCode: code,
-        playerId: ws.playerId,
-        players: 1,
-        mode
-      });
-    }
-
-    if (msg.action === 'join_room') {
-      leave(ws);
-
-      const code = String(msg.roomCode || '').toUpperCase().trim();
-      const room = rooms.get(code);
-
-      if (!room) {
-        return send(ws, {
-          type: 'error',
-          message: 'Sala nao encontrada'
-        });
+    switch (m.action) {
+      case 'create_room': {
+        leaveRoom(ws, true);
+        let code = String(m.roomCode || '').trim().toUpperCase();
+        if (!code || rooms.has(code)) code = newCode();
+        const room = { code, mode: m.mode || 'teams', host: ws, players: new Set([ws]), started: false };
+        rooms.set(code, room);
+        ws.room = room;
+        send(ws, { type: 'room_created', roomCode: code, mode: room.mode, players: 1 });
+        break;
       }
-
-      if (room.players.length >= MAX_PLAYERS) {
-        return send(ws, {
-          type: 'error',
-          message: 'Sala cheia'
-        });
+      case 'join_room': {
+        leaveRoom(ws, true);
+        const code = String(m.roomCode || '').trim().toUpperCase();
+        const room = rooms.get(code);
+        if (!room) return send(ws, { type: 'error', message: 'Sala não encontrada. Confira o código.' });
+        if (room.started) return send(ws, { type: 'error', message: 'Essa partida já começou.' });
+        if (room.players.size >= MAX_PLAYERS) return send(ws, { type: 'error', message: 'Sala cheia (máximo 4 jogadores).' });
+        room.players.add(ws);
+        ws.room = room;
+        send(ws, { type: 'room_joined', roomCode: code, mode: room.mode, players: room.players.size });
+        broadcast(room, { type: 'player_joined', roomCode: code, players: room.players.size }, ws);
+        break;
       }
-
-      room.players.push(ws);
-      ws.roomCode = code;
-
-      send(ws, {
-        type: 'room_joined',
-        roomCode: code,
-        playerId: ws.playerId,
-        players: room.players.length,
-        mode: room.mode
-      });
-
-      broadcast(room, {
-        type: 'player_joined',
-        playerId: ws.playerId,
-        players: room.players.length
-      }, ws);
-
-      return;
-    }
-
-    if (msg.action === 'game_event') {
-      const room = rooms.get(ws.roomCode);
-
-      if (room) {
-        broadcast(room, {
-          type: 'game_event',
-          playerId: ws.playerId,
-          event: msg.event
-        }, ws);
+      case 'start_match': {
+        const room = ws.room;
+        if (!room) return send(ws, { type: 'error', message: 'Você não está em uma sala.' });
+        if (room.host !== ws) return send(ws, { type: 'error', message: 'Só o criador da sala pode começar a partida.' });
+        if (room.started) return;
+        if (room.players.size < MIN_PLAYERS_TO_START)
+          return send(ws, { type: 'error', message: 'Aguarde pelo menos mais um jogador entrar na sala.' });
+        room.started = true;
+        // avisa TODOS os jogadores da sala (inclusive o criador) ao mesmo tempo
+        broadcast(room, { type: 'match_started', roomCode: room.code, mode: room.mode, players: room.players.size });
+        // libera a sala para uma próxima partida depois de alguns segundos
+        setTimeout(() => { room.started = false; }, 15000);
+        break;
       }
-      return;
-    }
-
-    if (msg.action === 'leave_room') {
-      leave(ws);
+      case 'leave_room': {
+        leaveRoom(ws, true);
+        send(ws, { type: 'left_room' });
+        break;
+      }
+      default:
+        send(ws, { type: 'error', message: 'Ação desconhecida.' });
     }
   });
 
-  ws.on('close', () => leave(ws));
-  ws.on('error', () => leave(ws));
+  ws.on('close', () => leaveRoom(ws, true));
+  ws.on('error', () => {});
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('Duelo 3D online na porta ' + PORT);
-});
+// mantém conexões vivas (importante em hospedagens como o Render)
+setInterval(() => {
+  for (const ws of wss.clients) if (ws.readyState === 1) { try { ws.ping(); } catch (_) {} }
+}, 30000);
+
+server.listen(PORT, () => console.log('Duelo 3D servidor ouvindo na porta ' + PORT));
+      
