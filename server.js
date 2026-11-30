@@ -1,118 +1,302 @@
-// Servidor do Duelo 3D (Node.js + WebSocket)
-// Protocolo usado pelo Duelo3D.html:
-//   cliente -> servidor: create_room | join_room | leave_room | start_match
-//   servidor -> cliente: connected | room_created | room_joined | player_joined |
-//                        player_left | left_room | match_started | error
-const http = require('http');
-const { WebSocketServer } = require('ws');
+      if (r.host !== ws || r.state !== 'lobby') {
+        return send(ws, {
+          t: 'error',
+          msg: 'Somente o anfitrião pode alterar o modo.'
+        });
+      }
 
-const PORT = process.env.PORT || 8080;
-const MAX_PLAYERS = 4;
-const MIN_PLAYERS_TO_START = 2;
+      r.mode = Number(m.mode || 0);
+      r.map = Number(m.map || 0);
+      broadcastRoom(r);
+      break;
+    }
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Servidor Duelo 3D online');
-});
-const wss = new WebSocketServer({ server });
+    case 'chat': {
+      const r = getRoom(ws);
 
-// rooms: código -> { code, mode, host: ws, players: Set<ws>, started: boolean }
-const rooms = new Map();
+      if (!r) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Entre em uma sala para conversar.'
+        });
+      }
 
-function send(ws, obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-function broadcast(room, obj, except) {
-  for (const p of room.players) if (p !== except) send(p, obj);
-}
-function newCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code;
-  do {
-    code = '';
-    for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
-  } while (rooms.has(code));
-  return code;
-}
+      const text = String(m.text || '').trim().slice(0, 120);
 
-function leaveRoom(ws, notify) {
-  const room = ws.room;
-  if (!room) return;
-  room.players.delete(ws);
-  ws.room = null;
-  if (room.players.size === 0) {
-    rooms.delete(room.code);
-    return;
+      if (text) {
+        broadcast(r, {
+          t: 'chat',
+          from: c.nick,
+          text
+        });
+      }
+
+      break;
+    }
+
+    case 'invite': {
+      const target = users.get(norm(m.to));
+      const r = getRoom(ws);
+
+      if (!r) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Crie ou entre em uma sala antes de convidar.'
+        });
+      }
+
+      if (!target || !alive(target)) {
+        return send(ws, { t: 'error', msg: 'Amigo offline.' });
+      }
+
+      if (target === ws) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Você não pode convidar a si mesmo.'
+        });
+      }
+
+      if (statusOf(target) === 'match' || clients.get(target).busy) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Esse jogador está ocupado.'
+        });
+      }
+
+      if (r.members.has(target)) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Esse jogador já está na sua sala.'
+        });
+      }
+
+      let map = invites.get(target);
+
+      if (!map) {
+        map = new Map();
+        invites.set(target, map);
+      }
+
+      map.set(norm(c.nick), {
+        from: ws,
+        code: r.code,
+        expires: now() + 60000
+      });
+
+      send(target, {
+        t: 'invite',
+        from: c.nick,
+        code: r.code,
+        ttl: 60000
+      });
+
+      send(ws, {
+        t: 'invite_sent',
+        to: clients.get(target).nick
+      });
+
+      break;
+    }
+
+    case 'invite_reply':
+      replyInvite(ws, m);
+      break;
+
+    case 'start_match': {
+      const r = getRoom(ws);
+
+      if (!r) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Você não está em uma sala.'
+        });
+      }
+
+      if (r.host !== ws) {
+        return send(ws, {
+          t: 'error',
+          msg: 'Somente o anfitrião pode iniciar.'
+        });
+      }
+
+      if (r.members.size < 2) {
+        return send(ws, {
+          t: 'error',
+          msg: 'São necessários pelo menos 2 jogadores online.'
+        });
+      }
+
+      if (r.state !== 'lobby') {
+        return send(ws, {
+          t: 'error',
+          msg: 'A partida já foi iniciada.'
+        });
+      }
+
+      r.state = 'countdown';
+      r.startedAt = now() + 5500;
+
+      broadcast(r, {
+        t: 'start',
+        at: r.startedAt,
+        mode: r.mode,
+        map: r.map,
+        players: publicPlayers(r)
+      });
+
+      setTimeout(() => {
+        if (rooms.get(r.code) === r && r.state === 'countdown') {
+          r.state = 'match';
+          broadcastRoom(r);
+        }
+      }, 5600);
+
+      break;
+    }
+
+    case 's': {
+      const r = getRoom(ws);
+
+      if (!r || r.state !== 'match') return;
+
+      const data = {
+        t: 's',
+        id: c.id,
+        x: +m.x || 0,
+        y: +m.y || 0,
+        z: +m.z || 0,
+        yaw: +m.yaw || 0,
+        p: +m.p || 0,
+        hp: +m.hp || 0,
+        al: m.al ? 1 : 0,
+        r: m.r ? 1 : 0,
+        c: m.c ? 1 : 0,
+        pr: m.pr ? 1 : 0,
+        ch: m.ch ? 1 : 0,
+        w: +m.w || 0
+      };
+
+      broadcast(r, data, ws);
+      break;
+    }
+
+    case 'ev': {
+      const r = getRoom(ws);
+
+      if (!r || r.state !== 'match') return;
+
+      const safe = {
+        t: 'ev',
+        id: c.id,
+        k: String(m.k || '').slice(0, 20),
+        to: String(m.to || ''),
+        d: Math.max(0, Math.min(500, Number(m.d) || 0)),
+        h: m.h ? 1 : 0,
+        i: Number.isInteger(m.i) ? m.i : undefined,
+        x: +m.x || 0,
+        y: +m.y || 0,
+        z: +m.z || 0,
+        dx: +m.dx || 0,
+        dy: +m.dy || 0,
+        dz: +m.dz || 0
+      };
+
+      broadcast(r, safe, ws);
+      break;
+    }
+
+    case 'match_end': {
+      const r = getRoom(ws);
+
+      if (r) {
+        r.state = 'ended';
+        broadcast(r, {
+          t: 'match_end',
+          winner: m.winner
+        });
+      }
+
+      break;
+    }
+
+    case 'state': {
+      const r = getRoom(ws);
+
+      if (r) {
+        broadcast(r, {
+          t: 'state',
+          from: c.nick,
+          data: m.data
+        }, ws);
+      }
+
+      break;
+    }
+
+    default:
+      send(ws, {
+        t: 'error',
+        msg: `Comando não reconhecido: ${String(t || 'vazio')}`
+      });
   }
-  // se o criador saiu, o próximo jogador assume a sala
-  if (room.host === ws) room.host = room.players.values().next().value;
-  if (notify) broadcast(room, { type: 'player_left', roomCode: room.code, players: room.players.size });
 }
 
-wss.on('connection', (ws) => {
-  ws.room = null;
-  send(ws, { type: 'connected', message: 'Conectado ao servidor do Duelo 3D.' });
+wss.on('connection', ws => {
+  const id =
+    Math.random().toString(36).slice(2, 10) +
+    now().toString(36).slice(-4);
 
-  ws.on('message', (raw) => {
-    let m;
-    try { m = JSON.parse(raw.toString()); } catch (_) { return send(ws, { type: 'error', message: 'Mensagem inválida.' }); }
+  clients.set(ws, {
+    id,
+    nick: 'JOGADOR',
+    room: null,
+    busy: false,
+    token: ''
+  });
 
-    switch (m.action) {
-      case 'create_room': {
-        leaveRoom(ws, true);
-        let code = String(m.roomCode || '').trim().toUpperCase();
-        if (!code || rooms.has(code)) code = newCode();
-        const room = { code, mode: m.mode || 'teams', host: ws, players: new Set([ws]), started: false };
-        rooms.set(code, room);
-        ws.room = room;
-        send(ws, { type: 'room_created', roomCode: code, mode: room.mode, players: 1 });
-        break;
+  ws.on('message', raw => onMessage(ws, raw));
+
+  ws.on('close', () => {
+    const c = clients.get(ws);
+    if (!c) return;
+
+    leave(ws, true);
+
+    if (users.get(norm(c.nick)) === ws) {
+      users.delete(norm(c.nick));
+    }
+
+    clients.delete(ws);
+    invites.delete(ws);
+
+    for (const [target, map] of invites) {
+      for (const [key, inv] of map) {
+        if (inv.from === ws) map.delete(key);
       }
-      case 'join_room': {
-        leaveRoom(ws, true);
-        const code = String(m.roomCode || '').trim().toUpperCase();
-        const room = rooms.get(code);
-        if (!room) return send(ws, { type: 'error', message: 'Sala não encontrada. Confira o código.' });
-        if (room.started) return send(ws, { type: 'error', message: 'Essa partida já começou.' });
-        if (room.players.size >= MAX_PLAYERS) return send(ws, { type: 'error', message: 'Sala cheia (máximo 4 jogadores).' });
-        room.players.add(ws);
-        ws.room = room;
-        send(ws, { type: 'room_joined', roomCode: code, mode: room.mode, players: room.players.size });
-        broadcast(room, { type: 'player_joined', roomCode: code, players: room.players.size }, ws);
-        break;
-      }
-      case 'start_match': {
-        const room = ws.room;
-        if (!room) return send(ws, { type: 'error', message: 'Você não está em uma sala.' });
-        if (room.host !== ws) return send(ws, { type: 'error', message: 'Só o criador da sala pode começar a partida.' });
-        if (room.started) return;
-        if (room.players.size < MIN_PLAYERS_TO_START)
-          return send(ws, { type: 'error', message: 'Aguarde pelo menos mais um jogador entrar na sala.' });
-        room.started = true;
-        // avisa TODOS os jogadores da sala (inclusive o criador) ao mesmo tempo
-        broadcast(room, { type: 'match_started', roomCode: room.code, mode: room.mode, players: room.players.size });
-        // libera a sala para uma próxima partida depois de alguns segundos
-        setTimeout(() => { room.started = false; }, 15000);
-        break;
-      }
-      case 'leave_room': {
-        leaveRoom(ws, true);
-        send(ws, { type: 'left_room' });
-        break;
-      }
-      default:
-        send(ws, { type: 'error', message: 'Ação desconhecida.' });
     }
   });
 
-  ws.on('close', () => leaveRoom(ws, true));
   ws.on('error', () => {});
 });
 
-// mantém conexões vivas (importante em hospedagens como o Render)
-setInterval(() => {
-  for (const ws of wss.clients) if (ws.readyState === 1) { try { ws.ping(); } catch (_) {} }
-}, 30000);
+const cleanup = setInterval(() => {
+  for (const [target, map] of invites) {
+    for (const [key, inv] of map) {
+      if (inv.expires < now()) map.delete(key);
+    }
+  }
+}, 15000);
 
-server.listen(PORT, () => console.log('Duelo 3D servidor ouvindo na porta ' + PORT));
-      
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`BATTLE 3D server ouvindo na porta ${PORT}`);
+});
+
+process.on('SIGTERM', () => {
+  clearInterval(cleanup);
+
+  for (const ws of wss.clients) {
+    ws.close();
+  }
+
+  server.close(() => process.exit(0));
+});
