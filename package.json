@@ -1,17 +1,12 @@
-
 {
   "name": "duelo3d-server",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Servidor online do Duelo 3D",
-  "main": "server.js",
+  "version": "2.2.0",
+  "description": "Servidor online do Duelo 3D v2.2 — salas, PRONTO, mapa/modo, convites, chat, reconexão, contagem sincronizada e sincronização de partida",
+  "main": "servidor_duelo3d_v2_2.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node servidor_duelo3d_v2_2.js",
+    "test": "node teste_servidor.js"
   },
-  "engines": {
-    "node": ">=18"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
-  }
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
 }
